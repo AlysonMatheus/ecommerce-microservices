@@ -259,11 +259,11 @@ Dizer o que o projeto não faz faz parte do projeto.
 
 ## Roadmap
 
-- [ ] Testes de serviço com Mockito (`StockService` e `OrderService`)
-- [ ] Teste de integração com Testcontainers (Postgres e RabbitMQ), incluindo concorrência no lock do estoque
+- [X] Testes de serviço com Mockito (`StockService` e `OrderService`)
+- [X] Teste de integração com Testcontainers (Postgres e RabbitMQ), incluindo concorrência no lock do estoque
 - [ ] Retry com backoff e dead letter queue
 - [ ] Publisher confirms e `SKIP LOCKED` no relay, mais limpeza do outbox
-- [ ] `docker compose up --build` subindo os três serviços e os bancos
+- [X] `docker compose up --build` subindo os três serviços e os bancos
 - [ ] Métricas no Prometheus e painel no Grafana
 - [ ] Correlation ID nos logs entre serviços
 
