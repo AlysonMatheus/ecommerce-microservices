@@ -277,6 +277,7 @@ class StockServiceIT {
             start.countDown();
 
             for (Future<Object> future : futures) {
+                future.get(30, TimeUnit.SECONDS);
             }
             executor.shutdown();
 
@@ -375,6 +376,7 @@ class StockServiceIT {
                 future.get(30, TimeUnit.SECONDS);
             }
             executor.shutdown();
+
 
 
         }
