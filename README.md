@@ -12,15 +12,18 @@ O projeto simula o fluxo de um e-commerce: o cliente cria um pedido, o estoque �
 
 - [Arquitetura](#arquitetura)
 - [Fluxo de um pedido](#fluxo-de-um-pedido)
+- [Quando uma mensagem falha](#quando-uma-mensagem-falha)
 - [Decisões de projeto](#decisões-de-projeto)
 - [Stack](#stack)
 - [Como rodar](#como-rodar)
 - [Testando o fluxo](#testando-o-fluxo)
 - [Testes automatizados](#testes-automatizados)
+- [Solução de problemas](#solução-de-problemas)
 - [Limitações conhecidas](#limitações-conhecidas)
 - [Roadmap](#roadmap)
 - [Estrutura do repositório](#estrutura-do-repositório)
-  Para os detalhes técnicos (modelo de dados, contratos dos eventos, filas e decisões descartadas), veja o [ARQUITETURA.md](ARQUITETURA.md).
+
+Para os detalhes técnicos (modelo de dados, contratos dos eventos, filas e decisões descartadas), veja o [ARQUITETURA.md](ARQUITETURA.md).
 
 ## Arquitetura
 
@@ -65,7 +68,7 @@ sequenceDiagram
     participant R as RabbitMQ
     participant I as inventory-service
     participant N as notification-service
- 
+
     C->>O: POST /order
     O->>O: grava pedido PENDING e evento no outbox (mesma transação)
     O-->>C: resposta imediata
@@ -83,7 +86,29 @@ sequenceDiagram
 2. O estoque recebe `OrderCreated`, soma as quantidades por produto, trava as linhas e valida **todos** os itens antes de alterar qualquer um.
 3. Se tudo cabe, reserva e publica `StockReserved`. Se qualquer item falha, não altera nada e publica `StockRejected` com o motivo.
 4. O `order-service` muda o pedido para `CONFIRMED` ou `CANCELLED`, e o `notification-service` registra a notificação.
-   Por isso a resposta do `POST` é sempre a mesma, e o resultado real aparece depois, no status do pedido. Isso é consistência eventual: por alguns instantes o pedido fica `PENDING`.
+
+Por isso a resposta do `POST` é sempre a mesma, e o resultado real aparece depois, no status do pedido. Isso é consistência eventual: por alguns instantes o pedido fica `PENDING`.
+
+## Quando uma mensagem falha
+
+As filas do `order-service` e do `inventory-service` têm uma **dead letter queue** (DLQ). O desenho é este:
+
+```
+mensagem -> o listener falha -> retry com espera crescente
+                                      |
+                          esgotou as tentativas? -> fila morta (*.dlq), com o corpo preservado
+```
+
+| Fila de trabalho | Fila morta |
+|---|---|
+| `inventory.order-created.queue` | `inventory.order-created.dlq` |
+| `order.stock-reserved.queue` | `order.stock-reserved.dlq` |
+| `order.stock-rejected.queue` | `order.stock-rejected.dlq` |
+
+- Cada fila de trabalho aponta para o exchange `orders.dlx` (do tipo direct), que entrega a mensagem rejeitada na fila morta correspondente.
+- Uma mensagem malformada (JSON que não converte para o evento) não adianta tentar de novo, então vai direto para a fila morta.
+- Para investigar, abra o painel do RabbitMQ, entre na fila `.dlq`, use *Get messages* e leia o cabeçalho `x-death`, que mostra de qual fila a mensagem veio e por que morreu.
+- O reprocessamento é **manual**: quem opera o sistema inspeciona a fila morta e decide o que fazer.
 
 ## Decisões de projeto
 
@@ -96,6 +121,7 @@ sequenceDiagram
 | **Lock pessimista no estoque** | `SELECT ... FOR UPDATE` ordenado por `product_id` evita reservar o último item duas vezes e evita deadlock entre pedidos que dividem produtos |
 | **Reserva "tudo ou nada"** | Valida todos os itens antes de reservar qualquer um, então não há nada a desfazer |
 | **Rejeição não é exceção** | Falta de estoque é um resultado de negócio. Lançar exceção desfaria a transação e faria o RabbitMQ reentregar a mensagem para sempre |
+| **Dead letter queue com retry** | Uma falha técnica persistente não trava a fila nem se perde: depois das tentativas, a mensagem vai para a fila morta, onde pode ser inspecionada |
 | **Regras de negócio nas entidades** | `Order` e `Stock` não têm setters. O estado só muda por métodos como `confirm()`, `cancel()`, `reserve()` e `release()`, que protegem as regras |
 | **DTOs separados das entidades** | A API nunca expõe a entidade, e o request só carrega o que o cliente pode decidir. Os itens do pedido saem como `OrderItemResponse`, convertidos dentro da transação do service |
 | **Erros no formato `ProblemDetail` (RFC 7807)** | Um formato padrão da plataforma, em vez de um inventado |
@@ -113,6 +139,7 @@ sequenceDiagram
 - JUnit 5, AssertJ, Mockito e Testcontainers (Postgres e RabbitMQ)
 - Lombok
 - Docker Compose e GitHub Actions (CI)
+
 ## Como rodar
 
 ### Opção 1: Docker Compose (recomendada)
@@ -120,53 +147,60 @@ sequenceDiagram
 Só precisa do Docker. Ele sobe os três serviços, os dois bancos e o RabbitMQ.
 
 1. Crie o arquivo de credenciais a partir do modelo:
-```bash
-cp .env.example .env
-```
 
-Edite o `.env` se quiser outra senha (o `.env` não vai para o Git).
+   ```bash
+   cp .env.example .env
+   ```
+
+   Edite o `.env` se quiser outra senha (o `.env` não vai para o Git).
 
 2. Suba tudo:
-```bash
-docker compose up --build
-```
 
-O primeiro build baixa as dependências e demora alguns minutos. Quando os três serviços logarem a subida do Tomcat, o sistema está pronto.
+   ```bash
+   docker compose up --build
+   ```
+
+   O primeiro build baixa as dependências e demora alguns minutos. Quando os três serviços logarem a subida do Tomcat, o sistema está pronto.
 
 3. Confira a saúde dos serviços:
+
     - http://localhost:8081/actuator/health
     - http://localhost:8082/actuator/health
     - http://localhost:8083/actuator/health
-      A senha do banco só é aplicada na **primeira** criação dos volumes. Se mudar o `.env` depois, rode `docker compose down -v` para recriá-los (isso apaga os dados).
 
 ### Opção 2: serviços pela IDE
 
 Útil para desenvolver e depurar. Pré-requisitos: JDK 21, Maven, Docker e PostgreSQL local.
 
 1. Crie dois bancos vazios (um comando por vez, pois o `CREATE DATABASE` não funciona dentro de transação):
-```sql
-CREATE DATABASE orders;
-CREATE DATABASE inventory;
-```
+
+   ```sql
+   CREATE DATABASE orders;
+   CREATE DATABASE inventory;
+   ```
 
 2. Crie o `.env` na raiz com `DB_USER` e `DB_PASSWORD`. Os serviços o leem automaticamente. Se a porta do seu Postgres não for `5432`, ajuste a `DB_URL` no `application.yml` de cada serviço.
+
 3. Suba só o RabbitMQ:
-```bash
-docker compose up -d rabbitmq
-```
+
+   ```bash
+   docker compose up -d rabbitmq
+   ```
 
 4. Suba os serviços, nesta ordem (o estoque primeiro, para a sua fila já existir):
-```bash
-mvn -pl inventory-service spring-boot:run
-mvn -pl order-service spring-boot:run
-mvn -pl notification-service spring-boot:run
-```
+
+   ```bash
+   mvn -pl inventory-service spring-boot:run
+   mvn -pl order-service spring-boot:run
+   mvn -pl notification-service spring-boot:run
+   ```
 
 ### Endereços úteis
 
 - Swagger do pedido: http://localhost:8081/swagger-ui.html
 - Swagger do estoque: http://localhost:8082/swagger-ui.html
 - Painel do RabbitMQ: http://localhost:15672 (usuário `guest`, senha `guest`)
+
 ## Testando o fluxo
 
 ### Cadastrar produtos
@@ -230,6 +264,7 @@ Este é o teste que mostra o que o padrão resolve.
 3. No banco `orders`, a linha de `outbox_events` fica com `published_at` vazio, e o pedido fica `PENDING`.
 4. Suba o broker de novo: `docker compose start rabbitmq`.
 5. Em poucos segundos o relay publica o evento, o estoque reserva e o pedido vira `CONFIRMED`, sem ninguém reenviar nada.
+
 ### Validação e erros
 
 Lista de itens vazia, quantidade zero ou campos ausentes devolvem `400` com os campos inválidos. Um pedido inexistente devolve `404`, e cadastrar o mesmo produto duas vezes no estoque devolve `409`.
@@ -255,14 +290,25 @@ As regras de negócio vivem nas entidades, então os testes mais importantes rod
 
 ### Integração (Testcontainers)
 
-Sobem um Postgres e um RabbitMQ de verdade em containers e exercitam o que os mocks não alcançam: o Flyway com `ddl-auto: validate`, a transação real, o relacionamento do pedido com os itens e o lock do banco.
+Sobem um Postgres e um RabbitMQ de verdade em containers e exercitam o que os mocks não alcançam: o Flyway com `ddl-auto: validate`, a transação real, o relacionamento do pedido com os itens, o lock do banco e a publicação no broker.
 
 | Classe | O que prova |
 |---|---|
 | `OrderPersistenceIT` | Pedido, itens vinculados e evento do outbox gravados juntos, total com duas casas, status e data de criação, e a persistência de `confirm` e `cancel` no banco |
 | `StockServiceIT` | Reserva e rejeição gravadas no banco, resultado no outbox e em `processed_events`, o mesmo `eventId` entregue duas vezes reservando uma só vez, **pedidos simultâneos nunca reservando mais do que o saldo** (a prova do lock pessimista) e o cadastro sem sobrescrever o estoque existente |
+| `OutboxRelayIT` | O relay publica os pendentes do mais antigo para o mais novo, como JSON bruto, respeita o limite de 50 por ciclo, interrompe o lote quando o broker falha e retoma no ciclo seguinte |
 
 Os testes de integração usam o Testcontainers 1.21.4. Versões mais antigas não funcionam com o Docker Engine 29 ou mais novo (erro `Could not find a valid Docker environment`).
+
+## Solução de problemas
+
+| Sintoma | Causa e solução |
+|---|---|
+| `PRECONDITION_FAILED - inequivalent arg 'x-dead-letter-exchange'` ao subir um serviço | O RabbitMQ não altera os argumentos de uma fila que já existe. Apague a fila antiga pelo painel (aba *Queues*, botão *Delete*) ou recrie o broker com `docker compose rm -sf rabbitmq` e `docker compose up -d rabbitmq` |
+| A senha do banco mudou no `.env`, mas o serviço continua recusando | A senha só é aplicada na primeira criação do volume. Rode `docker compose down -v` (isso apaga os dados) |
+| `port is already allocated` | Outro programa usa a porta (por exemplo, um Postgres local). Troque a porta publicada no `docker-compose.yml` |
+| `Could not find a valid Docker environment` nos testes | O Docker Desktop precisa estar aberto, e o Testcontainers deve estar na versão 1.21.4 ou mais nova |
+| O pedido fica `PENDING` por mais de alguns segundos | Veja o painel do RabbitMQ: mensagens acumuladas indicam listener parado, e mensagens na `.dlq` indicam falha no processamento |
 
 ## Limitações conhecidas
 
@@ -271,22 +317,27 @@ Dizer o que o projeto não faz faz parte do projeto.
 - **Entrega "pelo menos uma vez".** Se a aplicação cair entre enviar e marcar como publicado, a mensagem sai duas vezes. Os consumidores são idempotentes, então isso não gera efeito colateral.
 - **O relay assume uma instância por serviço.** Com várias instâncias seria preciso `FOR UPDATE SKIP LOCKED` na consulta do lote.
 - **Sem confirmação do broker.** O relay marca como publicado depois de enviar, sem esperar o publisher confirm do RabbitMQ.
-- **Sem dead letter queue.** Um evento para um pedido inexistente é registrado no log e descartado. Uma falha técnica repetida volta para a fila.
+- **O reprocessamento da fila morta é manual.** Ninguém consome as filas `.dlq`: quem opera o sistema inspeciona e decide.
+- **O `notification-service` não tem DLQ.** Ele só registra log, então uma mensagem perdida ali não afeta pedido nem estoque.
+- **O retry roda dentro da thread do consumidor.** Enquanto uma mensagem espera entre as tentativas, as outras da mesma fila esperam atrás dela. Uma fila de retry com TTL evitaria isso.
 - **A tabela de outbox nunca é limpa.** Linhas publicadas ficam acumulando.
 - **A notificação só escreve no log.** Os eventos carregam apenas o `orderId`, e não há dados do cliente. O consumidor também não guarda o `eventId`, então uma entrega repetida gera uma linha de log repetida.
 - **A listagem de pedidos carrega os itens um pedido por vez** (o problema de N+1 consultas). Um `join fetch` resolveria se a lista crescer.
 - **O preço vem do cliente.** Não existe catálogo de produtos nem de clientes.
 - **Sem autenticação.**
+
 ## Roadmap
 
 - [x] Testes unitários das entidades e dos services (Mockito)
 - [x] Testes de integração com Testcontainers, incluindo concorrência no lock do estoque
+- [x] Teste de integração do relay do outbox publicando no RabbitMQ
 - [x] `docker compose up --build` subindo os três serviços, os bancos e o RabbitMQ
-- [ ] Teste de integração do relay do outbox publicando no RabbitMQ
-- [ ] Retry com backoff e dead letter queue
+- [x] Retry com backoff e dead letter queue (pedido e estoque)
+- [ ] Dead letter queue no `notification-service`
 - [ ] Publisher confirms e `SKIP LOCKED` no relay, mais limpeza do outbox
 - [ ] Métricas no Prometheus e painel no Grafana
 - [ ] Correlation ID nos logs entre serviços
+
 ## Estrutura do repositório
 
 ```
@@ -309,4 +360,3 @@ ecommerce-microservices/
     └── src/main/java/com/portfolio/notification/
         └── (service e messaging, sem banco nem API)
 ```
- 

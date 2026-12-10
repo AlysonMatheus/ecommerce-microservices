@@ -28,7 +28,7 @@ public class OutBoxRelay {
     @Scheduled(fixedDelay = 1000)
     @Transactional
     public void publishPending() {
-        List<OutBoxEvent> pending = repository.findTop50ByPublishedAtIsNullOrderByCreatedAtAsc();
+        List<OutBoxEvent> pending = repository.findPendingForUpdate(50);
         if (pending.isEmpty()) {
             return;
         }
